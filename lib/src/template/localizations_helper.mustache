@@ -1,0 +1,50 @@
+import 'dart:ui';
+import '{{fileName}}';
+
+extension {{className}}Helper on {{className}} {
+  {{returnType}} getTranslation(
+    String key, {
+    List<Object> args = const [],
+  }) {
+    switch (key) {
+{{#cases}}
+      case '{{name}}':
+{{#asserts}}
+        {{.}}
+{{/asserts}}
+        return {{expression}};
+{{/cases}}
+      default:
+        return {{notFound}};
+    }
+  }
+
+  static Locale? getLocaleFromLanguageTag(String code) {
+    final tags = code.replaceAll('_', '-').split('-');
+    final parseLanguageCode = tags.elementAtOrNull(0);
+    final parseScriptCode = tags.length > 1 && tags[1].length == 4
+        ? tags[1]
+        : null;
+    final parseCountryCode = tags.length > 1 && tags[1].length != 4
+        ? tags[1]
+        : tags.elementAtOrNull(2);
+    for (final supported in {{className}}.supportedLocales) {
+      if (supported.languageCode != parseLanguageCode) {
+        continue;
+      }
+      final scriptCode = supported.scriptCode;
+      final countryCode = supported.countryCode;
+      if (scriptCode == null && countryCode == null) {
+        return supported;
+      }
+      if (scriptCode != null && scriptCode != parseScriptCode) {
+        continue;
+      }
+      if (countryCode != null && countryCode != parseCountryCode) {
+        continue;
+      }
+      return supported;
+    }
+    return null;
+  }
+}

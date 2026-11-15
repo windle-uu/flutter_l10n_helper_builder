@@ -1,50 +1,21 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:analyzer/dart/analysis/utilities.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 import 'package:build/build.dart';
 import 'package:collection/collection.dart';
 import 'package:dart_style/dart_style.dart';
+import 'package:mustache_template/mustache_template.dart';
 import 'package:path/path.dart' as p;
-import 'package:yaml/yaml.dart';
 
-class L10nConfig {
-  final String arbDir;
-  final String outputDir;
-  final String templateArbFile;
-  final String outputLocalizationFile;
-  final String outputClass;
-  final bool nullableGetter;
-  final String? header;
-  final bool? format;
-
-  const L10nConfig({
-    required this.arbDir,
-    required this.outputDir,
-    required this.templateArbFile,
-    required this.outputLocalizationFile,
-    required this.outputClass,
-    required this.nullableGetter,
-    this.header,
-    this.format,
-  });
-
-  factory L10nConfig.fromYamlString(String yamlString) {
-    final yamlMap = loadYaml(yamlString) as YamlMap;
-    return L10nConfig(
-      arbDir: yamlMap['arb-dir'] ?? 'lib/l10n',
-      outputDir: yamlMap['output-dir'] ?? 'lib/l10n',
-      templateArbFile: yamlMap['template-arb-file'] ?? 'en.arb',
-      outputLocalizationFile:
-          yamlMap['output-localization-file'] ?? 'app_localizations.dart',
-      outputClass: yamlMap['output-class'] ?? 'AppLocalizations',
-      nullableGetter: yamlMap['nullable-getter'] ?? false,
-      header: yamlMap['header'],
-      format: yamlMap['format'],
-    );
-  }
-}
+/// The mustache template that owns the layout of the generated file.
+///
+/// It is shipped inside `lib/` so the builder can read it from the asset graph
+/// of the package it runs in.
+final AssetId _templateId = AssetId(
+  'l10n_helper_builder',
+  'lib/src/template/localizations_helper.mustache',
+);
 
 class L10nHelperBuilder extends Builder {
   @override
@@ -54,140 +25,108 @@ class L10nHelperBuilder extends Builder {
 
   @override
   FutureOr<void> build(BuildStep buildStep) async {
-    final l10n = File('l10n.yaml');
-    if (!await l10n.exists()) return;
-
-    final l10nString = await l10n.readAsString();
-    final l10nConfig = L10nConfig.fromYamlString(l10nString);
-
-    final targetPath = p.join(
-      l10nConfig.outputDir,
-      l10nConfig.outputLocalizationFile,
-    );
-    if (!p.equals(buildStep.inputId.path, targetPath)) return;
-
-    final content = await buildStep.readAsString(buildStep.inputId);
-    final result = _genContent(
-      content,
-      fileName: l10nConfig.outputLocalizationFile,
-      className: l10nConfig.outputClass,
-      nullable: l10nConfig.nullableGetter,
-      header: l10nConfig.header,
-    );
-
-    if (result != null) {
-      final outputId = buildStep.inputId.changeExtension('.helper.dart');
-      await buildStep.writeAsString(outputId, result);
+    // Generated helpers are `.dart` files as well, never process them again.
+    if (buildStep.inputId.path.endsWith('.helper.dart')) {
+      return;
     }
+
+    final model = _buildModel(
+      await buildStep.readAsString(buildStep.inputId),
+      fileName: p.basename(buildStep.inputId.path),
+    );
+    if (model == null) {
+      return;
+    }
+
+    final template = Template(
+      await buildStep.readAsString(_templateId),
+      name: p.basename(_templateId.path),
+      // The template produces Dart source, HTML escaping would corrupt it.
+      htmlEscapeValues: false,
+    );
+
+    await buildStep.writeAsString(
+      buildStep.inputId.changeExtension('.helper.dart'),
+      _format(template.renderString(model)),
+    );
   }
 
-  String? _genContent(
+  String _format(String source) =>
+      DartFormatter(languageVersion: DartFormatter.latestLanguageVersion)
+          .format(source);
+
+  /// Builds the mustache context for [content], or returns `null` when the file
+  /// does not declare generated localizations.
+  Map<String, Object?>? _buildModel(
     String content, {
     required String fileName,
-    required String className,
-    bool nullable = true,
-    String? header,
   }) {
-    final astResult = parseString(content: content);
-    final targetClass = astResult.unit.declarations
-        .whereType<ClassDeclaration>()
-        .firstWhereOrNull((e) => e.namePart.typeName.lexeme == className);
+    // Cheap prefilter, only localization related libraries are parsed further.
+    if (!content.contains('Localizations')) {
+      return null;
+    }
+
+    final astResult = parseString(content: content, throwIfDiagnostics: false);
+    final targetClass = _findLocalizationsClass(
+      astResult.unit.declarations.whereType<ClassDeclaration>(),
+    );
     if (targetClass == null) {
       return null;
     }
 
-    final methods = targetClass.body.members
-        .whereType<MethodDeclaration>()
-        .where((m) => m.isGetter || (!m.isGetter && !m.isSetter && !m.isStatic))
-        .toList();
+    final methods = _translatableMembers(targetClass);
     if (methods.isEmpty) {
       return null;
     }
 
-    final buffer = StringBuffer();
-    buffer.writeAll([
-      ?header,
-      "import 'dart:ui';",
-      "import '$fileName';",
-      'extension ${className}Helper on $className{',
-      'String${nullable ? "?" : ""} getTranslation(String key,{List<Object> args=const []}){',
-      'switch(key){',
-    ]);
-    for (final method in methods) {
-      final name = method.name.lexeme;
-      buffer.write("case '$name':");
-      if (method.isGetter) {
-        buffer.write('return $name;');
-      } else {
-        final params =
-            method.parameters?.parameters.toList(growable: false) ??
-            const <FormalParameter>[];
-        final argsList = <String>[];
-        if (params.length > 1) {
-          buffer.write(
-            "assert(args.length>=${params.length},'Not enough parameters.');",
-          );
-        } else {
-          buffer.write("assert(args.isNotEmpty,'Not enough parameters.');");
-        }
-        for (int i = 0; i < params.length; i++) {
-          final p = params[i];
-          final typeName = _getParamType(p);
-          final isNamed = p.isNamed;
-          final castExpr = 'args[$i] as $typeName';
+    final nullable = _hasNullableLookup(targetClass);
+    return {
+      'fileName': fileName,
+      'className': targetClass.namePart.typeName.lexeme,
+      'returnType': nullable ? 'String?' : 'String',
+      'notFound': nullable ? 'null' : 'key',
+      'cases': methods.map(_buildCase).toList(),
+    };
+  }
 
-          if (isNamed) {
-            final paramName = _getParamName(p);
-            argsList.add('$paramName: $castExpr');
-          } else {
-            argsList.add(castExpr);
-          }
-          buffer.write(
-            "assert(args[$i] is $typeName,'The parameter type is incorrect.');",
-          );
-        }
-        final callArgs = argsList.join(', ');
-        buffer.write('return $name($callArgs);');
-      }
+  /// Describes a single `switch` case: its key, the assertions guarding the
+  /// arguments and the expression to return.
+  Map<String, Object?> _buildCase(MethodDeclaration method) {
+    final name = method.name.lexeme;
+    if (method.isGetter) {
+      return {'name': name, 'asserts': const <String>[], 'expression': name};
     }
-    buffer.write('default:return ${nullable ? "null" : "key"};}}');
 
-    buffer.write('''static Locale? getLocaleFromLanguageTag(String code) {
-        final tags = code.replaceAll('_', '-').split('-');
-        final parseLanguageCode = tags.elementAtOrNull(0);
-        final parseScriptCode = tags.length > 1 && tags[1].length == 4
-            ? tags[1]
-            : null;
-        final parseCountryCode = tags.length > 1 && tags[1].length != 4
-            ? tags[1]
-            : tags.elementAtOrNull(2);
-        for (final supported in $className.supportedLocales) {
-          if (supported.languageCode != parseLanguageCode) {
-            continue;
-          }
-          final scriptCode = supported.scriptCode;
-          final countryCode = supported.countryCode;
-          if (scriptCode == null && countryCode == null) {
-            return supported;
-          }
-          if (scriptCode != null && scriptCode != parseScriptCode) {
-            continue;
-          }
-          if (countryCode != null && countryCode != parseCountryCode) {
-            continue;
-          }
-          return supported;
-        }
-        return null;
-    }''');
+    final params =
+        method.parameters?.parameters.toList(growable: false) ??
+        const <FormalParameter>[];
+    final asserts = <String>[];
+    if (params.length == 1) {
+      asserts.add("assert(args.isNotEmpty, 'Not enough parameters.');");
+    } else if (params.length > 1) {
+      asserts.add(
+        'assert(args.length >= ${params.length}, '
+        "'Not enough parameters.');",
+      );
+    }
 
-    buffer.write('}');
+    final callArgs = <String>[];
+    for (var index = 0; index < params.length; index++) {
+      final param = params[index];
+      final typeName = _getParamType(param);
+      final cast = 'args[$index] as $typeName';
+      callArgs.add(param.isNamed ? '${_getParamName(param)}: $cast' : cast);
+      asserts.add(
+        "assert(args[$index] is $typeName, "
+        "'The parameter type is incorrect.');",
+      );
+    }
 
-    final formatter = DartFormatter(
-      languageVersion: DartFormatter.latestLanguageVersion,
-    );
-
-    return formatter.format(buffer.toString());
+    return {
+      'name': name,
+      'asserts': asserts,
+      'expression': '$name(${callArgs.join(', ')})',
+    };
   }
 
   String _getParamName(FormalParameter p) {
@@ -211,5 +150,116 @@ class L10nHelperBuilder extends Builder {
     }
 
     return 'dynamic';
+  }
+
+  /// Locates the class that owns the translation getters.
+  ///
+  /// `flutter gen-l10n` emits a `LocalizationsDelegate<T>` next to the
+  /// generated class, and `T` is that class. The delegate is used as the
+  /// anchor so that `l10n.yaml` is not required, since gen-l10n options can
+  /// also be passed on the command line.
+  ClassDeclaration? _findLocalizationsClass(
+    Iterable<ClassDeclaration> declarations,
+  ) {
+    final classes = declarations.toList();
+    final candidates = <ClassDeclaration>[];
+
+    void addCandidate(ClassDeclaration? candidate) {
+      if (candidate != null && !candidates.contains(candidate)) {
+        candidates.add(candidate);
+      }
+    }
+
+    for (final classDeclaration in classes) {
+      final typeArgument = _delegateTypeArgument(classDeclaration);
+      if (typeArgument == null) {
+        continue;
+      }
+      final typeName = typeArgument.name.lexeme;
+      addCandidate(
+        classes.firstWhereOrNull(
+          (e) =>
+              e.namePart.typeName.lexeme == typeName &&
+              _hasStaticMember(e, 'supportedLocales'),
+        ),
+      );
+    }
+
+    // Fallback for handwritten files: the generated shape always declares both
+    // `delegate` and `supportedLocales` statically.
+    for (final classDeclaration in classes) {
+      if (_hasStaticMember(classDeclaration, 'supportedLocales') &&
+          _hasStaticMember(classDeclaration, 'delegate')) {
+        addCandidate(classDeclaration);
+      }
+    }
+
+    return candidates.firstWhereOrNull(
+      (e) => _translatableMembers(e).isNotEmpty,
+    );
+  }
+
+  /// Returns the `T` of the `LocalizationsDelegate<T>` supertype of [cls].
+  NamedType? _delegateTypeArgument(ClassDeclaration cls) {
+    final superclass = cls.extendsClause?.superclass;
+    if (superclass != null) {
+      final typeArgument = _localizationsTypeArgument(superclass);
+      if (typeArgument != null) {
+        return typeArgument;
+      }
+    }
+    for (final type in <NamedType>[
+      ...?cls.withClause?.mixinTypes,
+      ...?cls.implementsClause?.interfaces,
+    ]) {
+      final typeArgument = _localizationsTypeArgument(type);
+      if (typeArgument != null) {
+        return typeArgument;
+      }
+    }
+    return null;
+  }
+
+  NamedType? _localizationsTypeArgument(NamedType type) {
+    if (type.name.lexeme != 'LocalizationsDelegate') {
+      return null;
+    }
+    final argument = type.typeArguments?.arguments.firstOrNull;
+    return argument is NamedType ? argument : null;
+  }
+
+  /// Whether [cls] declares a static field, getter or method named [name].
+  bool _hasStaticMember(ClassDeclaration cls, String name) =>
+      cls.body.members.any(
+        (member) =>
+            (member is FieldDeclaration &&
+                member.isStatic &&
+                member.fields.variables.any((v) => v.name.lexeme == name)) ||
+            (member is MethodDeclaration &&
+                member.isStatic &&
+                member.name.lexeme == name),
+      );
+
+  List<MethodDeclaration> _translatableMembers(ClassDeclaration cls) => cls
+      .body
+      .members
+      .whereType<MethodDeclaration>()
+      .where((m) => m.isGetter || (!m.isGetter && !m.isSetter && !m.isStatic))
+      .toList();
+
+  /// `nullable-getter` controls the return type of the generated `of` lookup,
+  /// so it is derived from the source instead of being read from `l10n.yaml`.
+  bool _hasNullableLookup(ClassDeclaration cls) {
+    final lookup = cls.body.members
+        .whereType<MethodDeclaration>()
+        .firstWhereOrNull(
+          (m) => m.isStatic && !m.isGetter && m.name.lexeme == 'of',
+        );
+    final returnType = lookup?.returnType;
+    if (returnType == null) {
+      // The default value of `nullable-getter` in gen-l10n.
+      return true;
+    }
+    return returnType.question != null;
   }
 }
